@@ -739,9 +739,9 @@ function softRender() {
 
 
 /* ---------- Sending a message from the app ----------
-   The app calls an n8n webhook with the logged-in user's Supabase token. n8n checks that this user may see the
-   lead (same row-level rules as the app), sends the text through the WhatsApp Cloud API and saves it to `messages`. */
-const SEND_URL = 'https://gladki.app.n8n.cloud/webhook/crm-send-message';
+   Automation 2 CRM uses the Node.js backend. It verifies the signed-in Supabase user,
+   checks lead access and WhatsApp 24-hour window, sends through Meta and saves the message. */
+const SEND_URL = 'https://automation3.easyaiacademia.tech/api/crm/send-message';
 const WA_WINDOW_MS = 24 * 3600 * 1000;
 let sending = false;
 
@@ -792,9 +792,17 @@ window.sendMessage = async function() {
   try {
     const { data: { session } } = await supabaseClient.auth.getSession();
     if (!session) throw new Error('login');
-    // text/plain keeps this a "simple" request, so the browser does not need a CORS pre-flight
-    const res = await fetch(SEND_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-      body: JSON.stringify({ phone, text, token: session.access_token }) });
+    // The Node API requires JSON, a Bearer access token and a unique request ID.
+    // Cross-origin requests require CORS permission on the Node backend.
+    const requestId = crypto.randomUUID();
+    const res = await fetch(SEND_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${session.access_token}`
+      },
+      body: JSON.stringify({ phone, message: text, requestId })
+    });
     let out = {}; try { out = await res.json(); } catch (e) {}
     if (!res.ok || !out.ok) {
       const err = new Error(out.error || 'send_failed'); err.code = out.error; throw err;
@@ -809,9 +817,14 @@ window.sendMessage = async function() {
     const cur = document.getElementById('composer-input');
     if (cur && state.activePhone === phone && !cur.value) { cur.value = text; composerInput(cur); }
     updateChatsView();
+    console.error('[CRM] Send failed:', e);
     composerError(e.code === 'outside_24h' ? 'Not sent: the 24-hour WhatsApp reply window has closed.'
       : e.code === 'not_allowed' ? 'Not sent: you do not have access to this lead.'
-      : 'Not sent. Check your connection and try again.');
+      : e.code === 'unauthorized' ? 'Not sent: your session has expired. Please log in again.'
+      : e.code === 'invalid_request_id' ? 'Not sent: request ID validation failed.'
+      : e.code === 'invalid_message' ? 'Not sent: invalid phone number or message.'
+      : e.code === 'rate_limit_exceeded' ? 'Too many messages sent. Try again shortly.'
+      : 'Not sent. Check the backend connection and browser console.');
   }
   sending = false;
   refreshComposerState();
