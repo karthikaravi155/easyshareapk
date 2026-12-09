@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<title>EasyShare Leads</title>
+<title>EasyCoaching Leads</title>
 <meta name="theme-color" content="#0E1620">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon-192.png">
@@ -269,16 +269,17 @@ window.toggleTheme = function() {
 };
 function themeIcon() { return document.documentElement.getAttribute('data-theme') === 'light' ? '🌙' : '☀️'; }
 
-const SUPABASE_URL = 'https://jkkdmuxryhvydkumgnnr.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Impra2RtdXhyeWh2eWRrdW1nbm5yIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA2NTk3NTUsImV4cCI6MjEwNjIzNTc1NX0.R1nlIyfjO0WCsDkFjmy7ox9Ugy2JerQEfqWegbvpSJ8';
+const SUPABASE_URL = 'https://eirivhccneuehfjjoizl.supabase.co';
+const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImVpcml2aGNjbmV1ZWhmampvaXpsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ4MDk5MjksImV4cCI6MjExMDM4NTkyOX0.fW8EnqsQTKW2SzzWxCafs0o8RMGQDj3nCWuYIF5IxMk';
 
 const state = {
   session: null, profile: null, allProfiles: [], leads: [], messages: [],
-  page: 'dashboard', activePhone: null, tlFilter: 'all', loading: true, initError: false,
+  page: 'dashboard', activePhone: null, tlFilter: 'all', loading: true, initError: false, qualifications: {}, dataError: '',
 };
 
 let supabaseClient = null;
 try {
+  if (SUPABASE_ANON_KEY.startsWith('PASTE_')) throw new Error('Set Automation 3 Supabase publishable key in index.html');
   supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 } catch (e) {
   state.loading = false;
@@ -307,7 +308,7 @@ function fmtListTime(ts) {
 function initials(phone) { return String(phone).replace(/\D/g, '').slice(-2) || '??'; }
 
 async function init() {
-  if (!supabaseClient) { render(); return; }
+  if (!supabaseClient) { state.loading = false; render(); return; }
   try {
     const { data: { session } } = await supabaseClient.auth.getSession();
     state.session = session;
@@ -320,7 +321,7 @@ async function init() {
       const prevUid = state.session?.user?.id;
       state.session = session;
       if (!session) {
-        if (prevUid) { stopLive(); state.profile = null; state.leads = []; state.messages = []; state.activePhone = null; render(); }
+        if (prevUid) { stopLive(); state.profile = null; state.leads = []; state.messages = []; state.qualifications = {}; state.activePhone = null; render(); }
         return;
       }
       // Token refreshes and re-focus events must not rebuild the screen (that was resetting the chat scroll).
@@ -342,8 +343,15 @@ async function logout() { await supabaseClient.auth.signOut(); }
 
 async function loadAppData() {
   const uid = state.session.user.id;
-  const { data: profile } = await supabaseClient.from('profiles').select('*').eq('id', uid).single();
+  const { data: profile, error: profileError } = await supabaseClient.from('profiles').select('*').eq('id', uid).single();
+  if (profileError || !profile) {
+    console.error('[CRM] Profile load error:', profileError);
+    state.profile = null;
+    state.dataError = 'Your account needs a profile with admin or tl role in Automation 3 Supabase.';
+    return;
+  }
   state.profile = profile;
+  state.dataError = '';
 
   if (profile && profile.role === 'admin') {
     const { data: profiles } = await supabaseClient.from('profiles').select('*').eq('role', 'tl');
@@ -360,26 +368,42 @@ async function fetchAllRows(table, orderCol, ascending) {
   const rows = [];
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await supabaseClient.from(table).select('*')
-      .order(orderCol, { ascending }).order('id', { ascending })
-      .range(from, from + PAGE - 1);
-    if (error) throw error;
+      .order(orderCol, { ascending }).range(from, from + PAGE - 1);
+    if (error) throw new Error(`${table}: ${error.message}`);
     rows.push(...(data || []));
     if (!data || data.length < PAGE) break;
   }
   return rows;
 }
+function normalizeInbound(row) {
+  return {
+    id: row.meta_message_id,
+    phone: row.phone,
+    direction: 'in',
+    message: row.message_text || `[${row.message_type || 'unknown'}]`,
+    timestamp: row.sent_at || row.received_at,
+    referral: row.referral || null
+  };
+}
+function qualificationFor(phone) { return state.qualifications[phone] || {}; }
+function leadIsCompleted(lead) {
+  return qualificationFor(lead.phone).step === 'completed' || lead.status === 'awaiting_human';
+}
 async function fetchLeadsAndMessages() {
-  const [leads, messages] = await Promise.all([
+  const [leads, inbound, qualifications] = await Promise.all([
     fetchAllRows('leads', 'timestamp', false),
-    fetchAllRows('messages', 'timestamp', true),
+    fetchAllRows('academy_inbound_messages', 'sent_at', true),
+    fetchAllRows('academy_qualifications', 'updated_at', false)
   ]);
   state.leads = leads;
-  state.messages = messages.concat(state.messages.filter(m => m.pending));
+  state.messages = inbound.map(normalizeInbound);
+  state.qualifications = Object.fromEntries(qualifications.map(q => [q.phone, q]));
 }
 function dataSignature() {
-  const lastMsg = state.messages.length ? state.messages[state.messages.length - 1].id : 0;
-  const recentStatus = state.messages.slice(-40).map(m => m.status ? m.status[0] : '-').join('');   // so a new tick triggers a redraw
-  return state.messages.length + ':' + lastMsg + ':' + recentStatus + '|' + state.leads.map(l => [l.id, l.step, l.assigned_to, l.last_message, l.lead_name, l.timestamp].join('~')).join(',');
+  const lastMsg = state.messages.length ? state.messages[state.messages.length - 1].id : '';
+  return state.messages.length + ':' + lastMsg + '|' +
+    state.leads.map(l => [l.id, l.assigned_to, l.assigned_at, l.last_message, l.lead_name, l.timestamp].join('~')).join(';') + '|' +
+    Object.values(state.qualifications).map(q => [q.phone, q.step, q.stock_market_interest, q.stock_market_experience].join('~')).join(';');
 }
 
 /* ---------- Live updates ----------
@@ -392,7 +416,8 @@ function startLive() {
   stopLive();
   if (!supabaseClient || !state.session) return;
   liveChannel = supabaseClient.channel('crm-live')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, onMessageEvent)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'academy_inbound_messages' }, onMessageEvent)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'academy_qualifications' }, onQualificationEvent)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'leads' }, onLeadEvent)
     .subscribe((status) => { if (status === 'SUBSCRIBED') resync(); });
   pollTimer = setInterval(() => { if (!document.hidden) resync(); }, 30000);
@@ -408,15 +433,21 @@ async function resync() {
     const before = dataSignature();
     await fetchLeadsAndMessages();
     if (dataSignature() !== before) softRender();
-  } catch (e) { /* offline or a hiccup: keep what is on screen, try again next time */ }
+  } catch (e) { console.warn('[CRM] Refresh failed:', e.message); }
   syncing = false;
 }
 function onMessageEvent(payload) {
-  const m = payload.new;
-  if (!m || m.id == null) return;
-  if (m.direction === 'out') state.messages = state.messages.filter(x => !(x.pending && x.phone === m.phone && x.message === m.message));
+  const row = payload.new;
+  if (!row?.meta_message_id) return;
+  const m = normalizeInbound(row);
   const i = state.messages.findIndex(x => x.id === m.id);
   if (i >= 0) state.messages[i] = m; else state.messages.push(m);
+  softRender();
+}
+function onQualificationEvent(payload) {
+  const q = payload.new;
+  if (!q?.phone) return;
+  state.qualifications[q.phone] = q;
   softRender();
 }
 async function onLeadEvent(payload) {
@@ -429,9 +460,9 @@ async function onLeadEvent(payload) {
   if (!wasKnown) {
     // A lead this screen has not seen before (new, or just assigned to this team lead): load its history.
     try {
-      const { data } = await supabaseClient.from('messages').select('*').eq('phone', l.phone).order('timestamp', { ascending: true }).limit(1000);
+      const { data } = await supabaseClient.from('academy_inbound_messages').select('*').eq('phone', l.phone).order('sent_at', { ascending: true }).limit(1000);
       const have = new Set(state.messages.map(x => x.id));
-      for (const m of (data || [])) if (!have.has(m.id)) state.messages.push(m);
+      for (const row of (data || [])) if (!have.has(row.meta_message_id)) state.messages.push(normalizeInbound(row));
     } catch (e) {}
   }
   softRender();
@@ -444,7 +475,7 @@ function renderLogin() {
     <div class="login-wrap">
       <button class="theme-toggle-login" onclick="toggleTheme()" title="Toggle theme">${themeIcon()}</button>
       <div class="login-card">
-        <div class="login-brand">EasyShare <span>Leads</span></div>
+        <div class="login-brand">EasyCoaching <span>CRM</span></div>
         <div class="login-sub">Sign in to view your leads</div>
         <form id="login-form">
           <div class="field"><label>Email</label><input type="email" id="login-email" required autocomplete="username"></div>
@@ -488,7 +519,7 @@ function renderApp() {
   return `
     <div class="app">
       <div class="nav">
-        <div class="brand">EasyShare <span>Leads</span></div>
+        <div class="brand">EasyCoaching <span>CRM</span></div>
         <div class="who">Signed in as<br><strong style="color:var(--text)">${esc(state.profile?.name || state.session.user.email)}</strong>
           <div class="role-tag">${esc(state.profile?.role || '')}</div>
         </div>
@@ -520,7 +551,7 @@ function renderDashboard() {
   const leads = visibleLeads();
   const msgs = visibleMessages();
   const total = leads.length;
-  const done = leads.filter(l => l.step === 'done').length;
+  const done = leads.filter(leadIsCompleted).length;
   const open = total - done;
   return `
     <div class="page">
@@ -533,52 +564,66 @@ function renderDashboard() {
       </div>
       <div class="stat-grid">
         <div class="stat-card"><div class="stat-label">Total Leads</div><div class="stat-value">${total}</div><div class="stat-note">from WhatsApp</div></div>
-        <div class="stat-card"><div class="stat-label">Completed Signups</div><div class="stat-value">${done}</div><div class="stat-note">ready for advisor</div></div>
+        <div class="stat-card"><div class="stat-label">Qualified Leads</div><div class="stat-value">${done}</div><div class="stat-note">ready for advisor</div></div>
         <div class="stat-card"><div class="stat-label">In Progress</div><div class="stat-value">${open}</div><div class="stat-note">mid-flow</div></div>
-        <div class="stat-card"><div class="stat-label">Messages Logged</div><div class="stat-value">${msgs.length}</div><div class="stat-note">total exchanged</div></div>
+        <div class="stat-card"><div class="stat-label">Inbound Messages</div><div class="stat-value">${msgs.length}</div><div class="stat-note">received from WhatsApp</div></div>
       </div>
       <div class="panel-block">
         <h3>Live data</h3>
-        <p>This dashboard is connected to your Supabase database. New leads and messages from your WhatsApp automation appear here automatically, no refresh needed.</p>
+        <p>This EasyCoaching dashboard reads leads, answers and inbound WhatsApp messages from Automation 3 Supabase. Team-lead assignment is available to admins; message sending is not yet enabled.</p>
       </div>
     </div>`;
 }
 
+function formatAssignedAt(ts) {
+  if (!ts) return 'Not recorded';
+  const d = new Date(ts);
+  return isNaN(d) ? 'Not recorded' : d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hour12: true
+  });
+}
+function assignmentSelect(lead) {
+  return `<select aria-label="Assign lead to team lead" data-lead-id="${esc(lead.id)}" onchange="assignLead(this)" style="max-width:180px;">
+    <option value="" ${!lead.assigned_to ? 'selected' : ''}>Unassigned</option>
+    ${state.allProfiles.map(p => `<option value="${esc(p.id)}" ${lead.assigned_to === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+  </select>`;
+}
+window.assignLead = async function(el) {
+  if (state.profile?.role !== 'admin') return;
+  const id = Number(el.dataset.leadId);
+  const assigned_to = el.value || null;
+  el.disabled = true;
+  const { error } = await supabaseClient.from('leads').update({ assigned_to }).eq('id', id);
+  el.disabled = false;
+  if (error) { alert('Assignment failed: ' + error.message); await resync(); return; }
+  await resync();
+};
 function renderContacts() {
   const isAdmin = state.profile.role === 'admin';
-  // Fixed order: newest lead first, by the order each lead first arrived (its id never changes).
-  // A lead keeps its place here even when it sends new messages - only the Chats list reorders by latest message.
   const leads = visibleLeads().slice().sort((a, b) => Number(b.id) - Number(a.id));
-  const rows = leads.map(l => `
-    <tr>
+  const rows = leads.map(l => {
+    const q = qualificationFor(l.phone);
+    return `<tr>
       <td class="mono" data-label="Phone">+${esc(l.phone)}</td>
-      <td data-label="Name">${esc(l.lead_name) || '—'}</td>
-      ${isAdmin ? `<td data-label="Assigned to">${esc(tlName(l.assigned_to))}</td>` : ''}
-      <td data-label="Fund">${esc(l.fund_range) || '—'}</td>
-      <td data-label="Segment">${esc(l.segment) || '—'}</td>
-      <td data-label="State">${esc(l.state) || '—'}</td>
-      <td data-label="Language">${esc(l.language) || '—'}</td>
-      <td data-label="Status"><span class="tag ${l.step === 'done' ? 'done' : 'progress'}">${l.step === 'done' ? 'Completed' : 'In progress'}</span></td>
-    </tr>`).join('');
-  return `
-    <div class="page">
-      <div class="page-head">
-        <div>
-          <div class="page-title">Contacts</div>
-          <div class="page-sub">${leads.length} leads visible to you</div>
-        </div>
-        ${tlFilterHtml()}
-      </div>
-      <div class="table-wrap">
-        <div class="search-row"><input placeholder="Search by phone…" oninput="filterContacts(this.value)"></div>
-        <div class="table-scroll">
-          <table id="contacts-table">
-            <thead><tr><th>Phone</th><th>Name</th>${isAdmin ? '<th>Assigned TL</th>' : ''}<th>Fund</th><th>Segment</th><th>State</th><th>Language</th><th>Status</th></tr></thead>
-            <tbody>${rows || `<tr><td colspan="8" style="color:var(--text-faint);">No leads yet.</td></tr>`}</tbody>
-          </table>
-        </div>
-      </div>
-    </div>`;
+      <td data-label="Name">${esc(l.name || l.lead_name) || '—'}</td>
+      ${isAdmin ? `<td data-label="Assigned TL">${assignmentSelect(l)}</td><td data-label="Assigned on (IST)">${formatAssignedAt(l.assigned_at)}</td>` : ''}
+      <td data-label="Market Interest">${esc(q.stock_market_interest) || '—'}</td>
+      <td data-label="Experience">${esc(q.stock_market_experience) || '—'}</td>
+      <td data-label="Status"><span class="tag ${leadIsCompleted(l) ? 'done' : 'progress'}">${leadIsCompleted(l) ? 'Completed' : 'In progress'}</span></td>
+    </tr>`;
+  }).join('');
+  const columns = isAdmin ? 7 : 5;
+  return `<div class="page"><div class="page-head"><div>
+    <div class="page-title">Contacts</div>
+    <div class="page-sub">${leads.length} leads visible to you</div>
+    </div>${tlFilterHtml()}</div>
+    <div class="table-wrap"><div class="search-row"><input placeholder="Search by name or phone…" oninput="filterContacts(this.value)"></div>
+      <div class="table-scroll"><table id="contacts-table"><thead><tr>
+        <th>Phone</th><th>Name</th>${isAdmin ? '<th>Assigned TL</th><th>Assigned on (IST)</th>' : ''}
+        <th>Stock Market Interest</th><th>Trading Experience</th><th>Status</th>
+      </tr></thead><tbody>${rows || `<tr><td colspan="${columns}" style="color:var(--text-faint);">No leads yet.</td></tr>`}</tbody></table></div>
+    </div></div>`;
 }
 window.filterContacts = function(q) {
   const qDigits = q.replace(/\D/g, '');
@@ -623,7 +668,7 @@ function buildChatParts() {
   const listHtml = phones.length ? phones.map(phone => {
     const thread = groups.get(phone), last = thread.at(-1);
     const active = phone === state.activePhone ? 'active' : '';
-    const name = leadsByPhone.get(phone)?.lead_name || '';
+    const name = leadsByPhone.get(phone)?.name || leadsByPhone.get(phone)?.lead_name || '';
     const searchKey = (phone + ' ' + name).toLowerCase();
     return `<div class="lead-item ${active}" data-search="${esc(searchKey)}" onclick="selectChat('${phone}')">
       <div class="avatar">${initials(phone)}</div>
@@ -650,7 +695,7 @@ function buildChatParts() {
       bubblesHtml += `<div class="bubble ${m.direction}${m.pending ? ' pending' : ''}">${esc(m.message)}<span class="bubble-time mono">${m.pending ? 'Sending…' : fmtTime(m.timestamp)}${tickHtml(m)}</span></div>`;
     }
     if (open) bubblesHtml += `</div>`;
-    const headName = leadsByPhone.get(state.activePhone)?.lead_name || '';
+    const headName = leadsByPhone.get(state.activePhone)?.name || leadsByPhone.get(state.activePhone)?.lead_name || '';
     headHtml = `
       <div class="thread-head">
         <button class="back-btn" onclick="goBackToList()" aria-label="Back to chats">‹</button>
@@ -660,14 +705,9 @@ function buildChatParts() {
           ${headName ? `<div class="mono" style="font-size:11.5px;color:var(--text-dim);">+${state.activePhone}</div>` : ''}
         </div>
       </div>`;
-    composerHtml = `
-      <div class="composer" id="composer">
-        <div class="composer-note" id="composer-note"></div>
-        <div class="composer-row">
-          <textarea id="composer-input" rows="1" placeholder="Type a message" oninput="composerInput(this)" onkeydown="composerKey(event)" onfocus="setTimeout(scrollThreadToBottom, 300)"></textarea>
-          <button class="send-btn" id="send-btn" onclick="sendMessage()" aria-label="Send">➤</button>
-        </div>
-      </div>`;
+    composerHtml = `<div class="composer" style="padding:14px 18px;color:var(--text-dim);font-size:12px;">
+      Read-only WhatsApp history. CRM replies are not enabled in this EasyCoaching backend.
+    </div>`;
   }
   return { listHtml, headHtml, bubblesHtml, composerHtml };
 }
@@ -738,97 +778,10 @@ function softRender() {
 }
 
 
-/* ---------- Sending a message from the app ----------
-   Automation 2 CRM uses the Node.js backend. It verifies the signed-in Supabase user,
-   checks lead access and WhatsApp 24-hour window, sends through Meta and saves the message. */
-const SEND_URL = 'https://automation3.easyaiacademia.tech/api/crm/send-message';
-const WA_WINDOW_MS = 24 * 3600 * 1000;
-let sending = false;
-
-// WhatsApp only allows free-form messages within 24h of the lead's last message.
-function windowOpen(phone) {
-  let last = 0;
-  for (const m of state.messages) if (m.phone === phone && m.direction === 'in') last = Math.max(last, new Date(m.timestamp).getTime());
-  return last > 0 && (Date.now() - last) < WA_WINDOW_MS;
-}
-function refreshComposerState() {
-  const input = document.getElementById('composer-input'), btn = document.getElementById('send-btn'), note = document.getElementById('composer-note');
-  if (!input || !btn || !note || !state.activePhone) return;
-  const open = windowOpen(state.activePhone);
-  input.disabled = !open || sending;
-  btn.disabled = !open || sending || !input.value.trim();
-  input.placeholder = open ? 'Type a message' : 'Replies are locked: the lead has not messaged in the last 24 hours';
-  if (!open) { note.className = 'composer-note'; note.textContent = 'WhatsApp only allows replies within 24 hours of the lead’s last message.'; }
-  else if (note.dataset.kind !== 'err') { note.className = 'composer-note'; note.textContent = ''; }
-}
-window.composerInput = function(el) {
-  el.style.height = 'auto';
-  el.style.height = Math.min(el.scrollHeight, 140) + 'px';
-  const note = document.getElementById('composer-note');
-  if (note && note.dataset.kind === 'err') { note.dataset.kind = ''; note.textContent = ''; note.className = 'composer-note'; }
-  refreshComposerState();
-};
-window.composerKey = function(e) {
-  // Enter sends on a computer; Shift+Enter makes a new line. On a phone Enter always makes a new line (use the send button).
-  const isPhone = window.matchMedia('(max-width: 760px)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
-  if (e.key === 'Enter' && !e.shiftKey && !isPhone) { e.preventDefault(); sendMessage(); }
-};
-function composerError(msg) {
-  const note = document.getElementById('composer-note');
-  if (!note) return;
-  note.dataset.kind = 'err'; note.className = 'composer-note err'; note.textContent = msg;
-}
-window.sendMessage = async function() {
-  const input = document.getElementById('composer-input');
-  const phone = state.activePhone;
-  if (!input || !phone || sending) return;
-  const text = input.value.trim();
-  if (!text || !windowOpen(phone)) return;
-  sending = true;
-  const tmp = { id: 'tmp-' + Date.now(), phone, direction: 'out', message: text, timestamp: new Date().toISOString(), pending: true };
-  state.messages.push(tmp);
-  input.value = ''; input.style.height = 'auto';
-  updateChatsView({ forceBottom: true });
-  try {
-    const { data: { session } } = await supabaseClient.auth.getSession();
-    if (!session) throw new Error('login');
-    // The Node API requires JSON, a Bearer access token and a unique request ID.
-    // Cross-origin requests require CORS permission on the Node backend.
-    const requestId = crypto.randomUUID();
-    const res = await fetch(SEND_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${session.access_token}`
-      },
-      body: JSON.stringify({ phone, message: text, requestId })
-    });
-    let out = {}; try { out = await res.json(); } catch (e) {}
-    if (!res.ok || !out.ok) {
-      const err = new Error(out.error || 'send_failed'); err.code = out.error; throw err;
-    }
-    state.messages = state.messages.filter(m => m.id !== tmp.id);
-    sending = false;
-    await resync();
-    updateChatsView({ forceBottom: true });
-  } catch (e) {
-    state.messages = state.messages.filter(m => m.id !== tmp.id);
-    sending = false;
-    const cur = document.getElementById('composer-input');
-    if (cur && state.activePhone === phone && !cur.value) { cur.value = text; composerInput(cur); }
-    updateChatsView();
-    console.error('[CRM] Send failed:', e);
-    composerError(e.code === 'outside_24h' ? 'Not sent: the 24-hour WhatsApp reply window has closed.'
-      : e.code === 'not_allowed' ? 'Not sent: you do not have access to this lead.'
-      : e.code === 'unauthorized' ? 'Not sent: your session has expired. Please log in again.'
-      : e.code === 'invalid_request_id' ? 'Not sent: request ID validation failed.'
-      : e.code === 'invalid_message' ? 'Not sent: invalid phone number or message.'
-      : e.code === 'rate_limit_exceeded' ? 'Too many messages sent. Try again shortly.'
-      : 'Not sent. Check the backend connection and browser console.');
-  }
-  sending = false;
-  refreshComposerState();
-};
+/* WhatsApp CRM sending intentionally disabled: the Automation 3 chatbot backend
+   does not expose a verified, authenticated agent-sending endpoint.
+   Never send WhatsApp messages directly from the browser with a Meta token. */
+function refreshComposerState() {}
 
 const isPhoneWidth = () => window.matchMedia('(max-width: 760px)').matches;
 window.selectChat = function(phone) {
@@ -865,16 +818,16 @@ function render() {
   if (state.initError) {
     const isSandbox = /claude\.(ai|site)$/.test(location.hostname) || location.hostname === 'localhost';
     root.innerHTML = `<div class="loading" style="flex-direction:column;gap:10px;text-align:center;padding:30px;">
-      <div style="font-size:14px;color:var(--text);font-weight:700;">Can't reach the database</div>
+      <div style="font-size:14px;color:var(--text);font-weight:700;">Supabase configuration required</div>
       <div style="font-size:12.5px;max-width:360px;">${isSandbox
         ? `This sandboxed preview blocks outside network calls for security. This is expected here — once deployed to Vercel, this screen will load your real login and leads normally.`
-        : `The app couldn't connect to Supabase. This usually means your Supabase project is paused (free tier projects pause after inactivity — check your Supabase dashboard and resume it), or there's a network issue. Open the browser console (F12) for the exact error.`}</div>
+        : `Set the Automation 3 publishable/anon key in index.html, then redeploy. If set, inspect the browser console (F12) for the exact connection error.`}</div>
       <button class="btn-primary" style="width:auto;padding:8px 20px;margin-top:4px;" onclick="location.reload()">Retry</button>
     </div>`;
     return;
   }
   if (!state.session) { root.innerHTML = renderLogin(); wireLogin(); return; }
-  if (!state.profile) { root.innerHTML = `<div class="loading">Setting up your account… if this doesn't finish, ask your admin to check your profile record.</div>`; return; }
+  if (!state.profile) { root.innerHTML = `<div class="loading" style="padding:28px;text-align:center;">${esc(state.dataError || 'Your account needs an Automation 3 profile in Supabase.')}</div>`; return; }
 
   root.innerHTML = renderApp();
   const main = document.getElementById('main');
